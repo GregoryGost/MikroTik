@@ -46,7 +46,7 @@ echo "Install wget and unzip" && \
 apt-get update && \
 apt install -y wget unzip && \
 echo "Download CHR image chr-$ROS.img.zip as chr.img.zip" && \
-wget https://download.mikrotik.com/routeros/$ROS/chr-$ROS.img.zip -O chr.img.zip && \
+wget https://download.mikrotik.com/routeros/$ROS/install-image-$ROS.zip -O chr.img.zip && \
 echo "Unzip CHR image chr.img.zip > chr.img" && \
 gunzip -c chr.img.zip > chr.img  && \
 sleep 5 && \
