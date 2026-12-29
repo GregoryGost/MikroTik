@@ -241,7 +241,7 @@ class LaunchTests(unittest.TestCase):
             inspect.assert_not_called()
 
     def test_preview_and_recheck(self):
-        """A configured rehearsal verifies the injection. Revalidate the WAN after ERASE."""
+        """A configured rehearsal verifies the injection. Revalidate the WAN after confirmation."""
         for rehearsal in (True, False):
             initial, changed = snapshot(), snapshot()
             changed["interfaces"][1]["mtu"] = 1400

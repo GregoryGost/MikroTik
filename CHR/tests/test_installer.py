@@ -216,14 +216,35 @@ class CommandTests(unittest.TestCase):
         chr_install.confirm.assert_not_called()
         self.install.assert_not_called()
 
-    def test_confirmation(self):
-        """Reject EOF, a single key and the wrong disk. Accept only the displayed phrase."""
-        self.stack.enter_context(patch.object(self.output, "isatty", return_value=True))
-        for reply in ("", "n\n", "\n", "ERASE /dev/sda\n"):
-            with patch("builtins.open", return_value=io.StringIO(reply)), self.assertRaises(RuntimeError):
+    def test_confirmation_requires_terminal(self):
+        """Never accept redirected input as permission to overwrite the system disk."""
+        with patch.object(self.output, "isatty", return_value=False), patch("builtins.open") as terminal:
+            with self.assertRaisesRegex(RuntimeError, "Use a terminal"):
                 chr_install.confirm(self.plan)
-        with patch("builtins.open", return_value=io.StringIO("ERASE /dev/vda\n")):
-            chr_install.confirm(self.plan)
+            terminal.assert_not_called()
+
+    def test_confirmation_rejects_other_input(self):
+        """Only a complete line with the exact disk name may confirm a write."""
+        self.stack.enter_context(patch.object(self.output, "isatty", return_value=True))
+        for reply in ("", "\n", "y\n", "yes\n", "sda\n", "vda1\n", "/dev/vda\n", "ERASE /dev/vda\n",
+                      "VDA\n", "vda \n", "vda", "\nvda\n"):
+            with self.subTest(reply=reply), patch("builtins.open", return_value=io.StringIO(reply)), \
+                    self.assertRaisesRegex(RuntimeError, "Cancelled"):
+                chr_install.confirm(self.plan)
+
+    def test_confirmation_uses_short_disk_name(self):
+        """Show the full target and size but request only its device name, including any digits."""
+        for name in ("sda", "vda", "xvda", "nvme0n1", "mmcblk0"):
+            plan = self.plan._replace(disk="/dev/" + name, size=20 << 30)
+            output = io.StringIO()
+            with self.subTest(name=name), contextlib.redirect_stdout(output), \
+                    patch.object(output, "isatty", return_value=True), \
+                    patch("builtins.open", return_value=io.StringIO(name + "\n")) as terminal:
+                chr_install.confirm(plan)
+                terminal.assert_called_once_with("/dev/tty", encoding="utf-8")
+                self.assertIn(f"/dev/{name} (20480 MiB)", output.getvalue())
+                self.assertIn(f"Type {name} and press Enter", output.getvalue())
+                self.assertIn("Enter alone to cancel", output.getvalue())
 
     def test_only_target_swap(self):
         """Match a swap file by its backing filesystem and a block swap by its device number."""
