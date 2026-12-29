@@ -216,14 +216,35 @@ class CommandTests(unittest.TestCase):
         chr_install.confirm.assert_not_called()
         self.install.assert_not_called()
 
-    def test_confirmation(self):
-        """Reject EOF, a single key and the wrong disk. Accept only the displayed phrase."""
-        self.stack.enter_context(patch.object(self.output, "isatty", return_value=True))
-        for reply in ("", "n\n", "\n", "ERASE /dev/sda\n"):
-            with patch("builtins.open", return_value=io.StringIO(reply)), self.assertRaises(RuntimeError):
+    def test_confirmation_requires_terminal(self):
+        """Never accept redirected input as permission to overwrite the system disk."""
+        with patch.object(self.output, "isatty", return_value=False), patch("builtins.open") as terminal:
+            with self.assertRaisesRegex(RuntimeError, "Use a terminal"):
                 chr_install.confirm(self.plan)
-        with patch("builtins.open", return_value=io.StringIO("ERASE /dev/vda\n")):
-            chr_install.confirm(self.plan)
+            terminal.assert_not_called()
+
+    def test_confirmation_rejects_other_input(self):
+        """Reject EOF, blank lines, partial answers and anything beyond one affirmative letter."""
+        self.stack.enter_context(patch.object(self.output, "isatty", return_value=True))
+        for reply in ("", "\n", "n\n", "N\n", "y", "Y", "yes\n", "YY\n", " y\n", "Y \n",
+                      "vda\n", "/dev/vda\n", "ERASE /dev/vda\n", "\nY\n"):
+            with self.subTest(reply=reply), patch("builtins.open", return_value=io.StringIO(reply)), \
+                    self.assertRaisesRegex(RuntimeError, "Cancelled"):
+                chr_install.confirm(self.plan)
+
+    def test_confirmation_accepts_y(self):
+        """Show the target, size and consequences before accepting either case of Y."""
+        for name, reply in (("sda", "Y\n"), ("nvme0n1", "y\n")):
+            plan = self.plan._replace(disk="/dev/" + name, size=20 << 30)
+            output = io.StringIO()
+            with self.subTest(name=name, reply=reply), contextlib.redirect_stdout(output), \
+                    patch.object(output, "isatty", return_value=True), \
+                    patch("builtins.open", return_value=io.StringIO(reply)) as terminal:
+                chr_install.confirm(plan)
+                terminal.assert_called_once_with("/dev/tty", encoding="utf-8")
+                self.assertTrue(output.getvalue().endswith(
+                    f"ALL DATA ON /dev/{name} (20480 MiB) WILL BE LOST.\n"
+                    "Install CHR and reboot the VPS? [y/N] "))
 
     def test_only_target_swap(self):
         """Match a swap file by its backing filesystem and a block swap by its device number."""

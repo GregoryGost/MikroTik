@@ -811,16 +811,16 @@ def install(plan, image, active):
 
 
 def confirm(plan):
-    """An interactive, exact device confirmation is mandatory, including over SSH."""
+    """Default to cancellation unless the terminal supplies an explicit y or Y and Enter."""
     require(sys.stdout.isatty(), "Use a terminal (ssh -t) to install")
-    phrase = "ERASE " + plan.disk
-    print("ALL DATA ON THIS DISK WILL BE LOST. Save the network details OFF the VPS.")
+    require(Path(plan.disk).name, "Missing target disk name")
+    print("Save the network details OFF the VPS.")
     print("Limit inbound access at the provider before first boot. Keep a console available.")
     print("The initial password is stored in the image until first boot. Rotate it afterwards.")
-    print(f"Type {phrase} to write, verify and immediately restart, or press Enter to cancel.",
-          flush=True)
+    print(f"ALL DATA ON {plan.disk} ({plan.size // MIB} MiB) WILL BE LOST.")
+    print("Install CHR and reboot the VPS? [y/N] ", end="", flush=True)
     with open("/dev/tty", encoding="utf-8") as terminal:
-        require(terminal.readline() == phrase + "\n", "Cancelled")
+        require(terminal.readline() in ("y\n", "Y\n"), "Cancelled")
 
 
 def options():

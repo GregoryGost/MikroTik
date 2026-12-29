@@ -39,8 +39,8 @@
 `apt-get update && apt-get install curl e2fsprogs`. Ссылка ведёт на конкретный коммит.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/GregoryGost/MikroTik/743749c47d1a28cc93b96544e5faa50d5c86f7ea/CHR/make-chr.sh -o /root/make-chr.sh
-echo '81d9a5885dce9b29f108c174e0e15af2361689e859dc9047a3e6d897214782bb  /root/make-chr.sh' | sha256sum -c -
+curl -fsSL https://raw.githubusercontent.com/GregoryGost/MikroTik/533af06b854a0c1289b0f291d85757ec0058494d/CHR/make-chr.sh -o /root/make-chr.sh
+echo 'aea3959b22d874b1177c450e10d8d3704d339169a1237e8dd8fd1de314580317  /root/make-chr.sh' | sha256sum -c -
 ```
 
 Остановитесь при ошибке загрузки или несовпадении SHA-256. Обновите файл, даже если
@@ -98,8 +98,16 @@ bash /root/make-chr.sh 7.24.8 --username vpsops --allow-from "$TRUSTED"
 до 64 знаков. Имя должно заканчиваться буквой или цифрой и не начинаться с точки или дефиса.
 Штатное имя `admin` зарезервировано.
 
-Подтвердите запись точной фразой с именем диска, которую покажет скрипт.
-Пустая строка, другой диск и ввод без терминала отменяют операцию.
+Сверьте путь и размер системного диска в последнем предупреждении. Например, для диска на 20 ГиБ
+вы увидите такой запрос.
+
+```text
+ALL DATA ON /dev/sda (20480 MiB) WILL BE LOST.
+Install CHR and reboot the VPS? [y/N]
+```
+
+Для подтверждения введите `Y` или `y` и нажмите Enter. **Пустой Enter отменяет установку.**
+Любой другой ответ или отсутствие терминала также отменяет операцию.
 После успешной записи VPS сразу перезагрузится, а SSH-соединение закроется.
 
 Дождитесь применения конфигурации. Войдите с разрешённого адреса по SSH или через WinBox
