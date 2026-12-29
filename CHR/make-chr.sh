@@ -249,6 +249,64 @@ def load_image(version, name, pin, local):
         return extract(source, name, pin.lower())
 
 
+def check_firmware(machine, convert):
+    """Keep x86 BIOS and native ARM images intact. Never change firmware settings."""
+    efi = Path("/sys/firmware/efi")
+    if not efi.is_dir():
+        require(not convert and machine == "x86_64", "Expected Linux booted with UEFI")
+        return
+    require(machine != "x86_64" or convert,
+            "UEFI detected. Review the FAT16 conversion in README, then use --uefi")
+    require(machine == "x86_64" or not convert, "ARM64 already uses a native EFI image")
+    secure = efi / "efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    require(secure.is_file() and secure.read_bytes()[4:] == b"\x00",
+            "Secure Boot is enabled or its state cannot be verified")
+
+
+def prepare_uefi(image):
+    """Rebuild only the known x86 ext2 boot partition as FAT16 for standard UEFI firmware."""
+    # CHR uses a hybrid MBR/GPT. Preserve the partition table, flags and RouterOS partition.
+    start, sectors = struct.unpack_from("<II", image, 446 + 8)
+    second, = struct.unpack_from("<I", image, 462 + 8)
+    first, end = start * 512, (start + sectors) * 512
+    require((start, sectors, second) == (34, 65536, 65570) and
+            image[512:520] == b"EFI PART" and image[first + 1080:first + 1082] == b"\x53\xef" and
+            struct.unpack_from("<QQ", image, 1024 + 32) == (start, start + sectors - 1),
+            "Unrecognized CHR x86 boot layout. Refusing EFI conversion")
+
+    with tempfile.TemporaryDirectory() as work:
+        def tool(*args):
+            """Operate only on temporary files, without mounting the image or using loop devices."""
+            try:
+                return subprocess.check_output(args, cwd=work, stdin=subprocess.DEVNULL,
+                                               stderr=subprocess.PIPE)
+            except subprocess.CalledProcessError as error:
+                detail = error.stderr[-512:].decode(errors="replace").strip()
+                raise RuntimeError(f"EFI preparation failed in {args[0]}: {detail!r}") from error
+
+        source, target = Path(work) / "boot.ext2", Path(work) / "boot.fat"
+        source.write_bytes(image[first:end])
+        for folder, expected in (("/", {"EFI", "map", "lost+found"}), ("/EFI", {"BOOT"}),
+                                 ("/EFI/BOOT", {"BOOTX64.EFI"})):
+            listing = tool("debugfs", "-R", "ls -p " + folder, source)
+            entries = {line.split("/")[5] for line in listing.decode().splitlines() if line}
+            require(entries - {".", ".."} == expected, "Unexpected boot files in " + folder)
+
+        tool("mkfs.fat", "-F", "16", "-C", target, str((end - first) // 1024))
+        tool("mmd", "-i", target, "::/EFI", "::/EFI/BOOT")
+        for path in ("/EFI/BOOT/BOOTX64.EFI", "/map"):
+            # debugfs may return zero for a missing file. Require an actual dump and read it back.
+            file = Path(work) / Path(path).name
+            tool("debugfs", "-R", f"dump {path} {file.name}", source)
+            require(file.is_file() and file.stat().st_size > 0, "Missing " + path)
+            tool("mcopy", "-i", target, file, "::" + path)
+            require(tool("mcopy", "-i", target, "::" + path, "-") == file.read_bytes(),
+                    "FAT16 readback failed for " + path)
+        require(target.stat().st_size == end - first, "Unexpected FAT16 size")
+        image[first:end] = target.read_bytes()
+    print("UEFI: verified the original boot files on the new FAT16 partition.", flush=True)
+
+
 def swaps(members):
     """Select swap partitions and swap files on this disk, leaving other disks alone."""
     active = []
@@ -420,17 +478,19 @@ def main():
     parser.add_argument("version", nargs="?", help="RouterOS 7 version, for example 7.24.8")
     parser.add_argument("--network-only", action="store_true", help="print network JSON and exit")
     parser.add_argument("--dry-run", action="store_true", help="inspect and verify without writing")
+    parser.add_argument("--uefi", action="store_true", help="convert x86 CHR boot partition to FAT16 for UEFI")
     parser.add_argument("--sha256", help="pinned SHA-256 of the ZIP instead of the vendor sidecar")
     parser.add_argument("--archive", help="use a local ZIP (requires --sha256)")
     args = parser.parse_args()
     if args.network_only:
-        require(not any((args.version, args.dry_run, args.archive, args.sha256)),
+        require(not any((args.version, args.dry_run, args.uefi, args.archive, args.sha256)),
                 "--network-only must be used alone")
         print(json.dumps(network(), indent=2, sort_keys=True))
         return
     require(args.version, "Specify a RouterOS version or use --help")
     name = artifact(args.version, platform.machine())
     require(os.geteuid() == 0, "Run as root")
+    check_firmware(platform.machine(), args.uefi)
     plan = inspect()
     preflight(plan)
     active = swaps(plan.members)
@@ -440,6 +500,8 @@ def main():
     memory_check(2 * IMAGE_SIZE + sum(used for _, used, _ in active))
     with load_image(args.version, name, args.sha256, args.archive) as image:
         print("Verified archive SHA-256, ZIP and RAW image.", flush=True)
+        if args.uefi:
+            prepare_uefi(image)
         if args.dry_run:
             print("Dry run complete. No raw writes, swapoff, freeze or reboot attempted.")
             return

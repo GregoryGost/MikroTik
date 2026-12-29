@@ -150,6 +150,31 @@ class ImageTests(unittest.TestCase):
             with self.assertRaises((RuntimeError, zipfile.BadZipFile)):
                 chr_install.extract(io.BytesIO(payload), self.name, hashlib.sha256(payload).hexdigest())
 
+    def test_firmware_selection(self):
+        """Do not silently reformat the boot partition or try an unbootable x86 image."""
+        with patch.object(Path, "is_dir", return_value=False):
+            chr_install.check_firmware("x86_64", False)
+            with self.assertRaises(RuntimeError):
+                chr_install.check_firmware("x86_64", True)
+        with patch.object(Path, "is_dir", return_value=True), patch.object(Path, "is_file", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "--uefi"):
+                chr_install.check_firmware("x86_64", False)
+            with patch.object(Path, "read_bytes", return_value=bytes(5)):
+                chr_install.check_firmware("x86_64", True)
+                chr_install.check_firmware("aarch64", False)
+                with self.assertRaisesRegex(RuntimeError, "ARM64"):
+                    chr_install.check_firmware("aarch64", True)
+            with patch.object(Path, "read_bytes", return_value=bytes(4) + b"\x01"):
+                with self.assertRaisesRegex(RuntimeError, "Secure Boot"):
+                    chr_install.check_firmware("x86_64", True)
+
+    def test_changed_uefi_layout(self):
+        """Unexpected partition geometry must fail before invoking conversion tools."""
+        with patch.object(chr_install.subprocess, "check_output") as run:
+            with self.assertRaisesRegex(RuntimeError, "layout"):
+                chr_install.prepare_uefi(bytearray(self.data))
+        run.assert_not_called()
+
 
 class CommandTests(unittest.TestCase):
     """Keep the rehearsal, confirmation and export boundaries separate from installation."""
@@ -183,8 +208,9 @@ class CommandTests(unittest.TestCase):
         self.stack.enter_context(patch.object(sys, "argv", ["test", "7.24.8", "--dry-run"]))
         self.stack.enter_context(patch.object(os, "geteuid", return_value=0))
         verify = Mock(return_value=io.BytesIO())
-        self.stack.enter_context(patch.multiple(chr_install, load_image=verify, preflight=Mock(), swaps=Mock(return_value=[]),
-                                 network=Mock(), show_network=Mock(), memory_check=Mock(), confirm=Mock()))
+        self.stack.enter_context(patch.multiple(chr_install, load_image=verify, preflight=Mock(),
+                                 check_firmware=Mock(), swaps=Mock(return_value=[]), network=Mock(),
+                                 show_network=Mock(), memory_check=Mock(), confirm=Mock()))
         chr_install.main()
         verify.assert_called_once()
         chr_install.confirm.assert_not_called()
