@@ -61,7 +61,7 @@ class RouterOSTests(unittest.TestCase):
     def test_firewall(self):
         """Keep both flood chains, RAW lists, MSS/DSCP/DF/TTL and the terminal drops."""
         script = render(snapshot())
-        for table, count in (("filter", 19), ("raw", 2), ("nat", 1), ("mangle", 6)):
+        for table, count in (("filter", 20), ("raw", 2), ("nat", 1), ("mangle", 6)):
             self.assertEqual(script.count(f"/ip firewall {table} add "), count)
         self.assertEqual(script.count("psd=21,3s,3,1"), 4)
         self.assertEqual(script.count("address-list-timeout=4w2d"), 6)
@@ -73,19 +73,37 @@ class RouterOSTests(unittest.TestCase):
             self.assertIn(expected, script)
         self.assertEqual(script.count("new-mss=clamp-to-pmtu"), 2)
 
+    def test_access_list(self):
+        """Store the source once, without a timeout. Both WAN exceptions must use it."""
+        for source, prefix in (("198.51.100.2", "198.51.100.2/32"), ("198.51.100.0/24", "198.51.100.0/24")):
+            with self.subTest(source=source):
+                script = render(snapshot(), source)
+                self.assertEqual(script.count(source), 1)
+                entries = [line for line in script.splitlines() if line.startswith("/ip firewall address-list ")]
+                self.assertEqual(entries, [f"/ip firewall address-list add list=access-ip address={prefix}"])
+                self.assertNotIn("src-address=", script)
+                rules = [line for line in script.splitlines() if line.startswith("/ip firewall filter add ")
+                         and "src-address-list=access-ip" in line]
+                self.assertEqual(len(rules), 2)
+                for rule in rules:
+                    self.assertIn("action=accept chain=input", rule)
+                    self.assertIn("in-interface-list=WAN", rule)
+                self.assertIn("protocol=icmp", rules[0])
+                self.assertIn("protocol=tcp dst-port=22,8291 connection-state=new", rules[1])
+                self.assertLess(script.index(entries[0]), script.index(rules[0]))
+                self.assertLess(script.index(rules[1]), script.index("psd="))
+
     def test_restricted_services(self):
         """Management must precede PSD. Enable the WAN only after all guards are ready."""
         script = render(snapshot())
-        self.assertEqual(script.count("available-from=198.51.100.2/32"), 2)
-        self.assertIn("src-address=198.51.100.2/32 protocol=tcp dst-port=22,8291", script)
         self.assertIn("ftp|tftp|irc|h323|sip|pptp|rtsp", script)
         self.assertIn("/tool bandwidth-server set enabled=no", script)
         self.assertEqual(script.count("allowed-interface-list=Local"), 2)
         ordered = ["/interface ethernet disable", "/ip service disable", "dhcp-client remove",
                    "/user add", "/file remove", "/user disable", "/interface list member add",
-                   "dst-port=22,8291", "psd=", "jump-target=SYN-Protect", "jump-target=DDoS-Protect",
-                   "DROP-FORWARD", "/ip address add", "/ip service set ssh",
-                   "/ip service set winbox", "/interface ethernet enable"]
+                   "protocol=icmp", "dst-port=22,8291", "psd=", "jump-target=SYN-Protect", "jump-target=DDoS-Protect",
+                   "DROP-FORWARD", "/ip address add", "/ip service enable ssh",
+                   "/ip service enable winbox", "/interface ethernet enable"]
         offsets = [script.index(token) for token in ordered]
         self.assertEqual(offsets, sorted(offsets))
 
@@ -93,13 +111,44 @@ class RouterOSTests(unittest.TestCase):
         """Earlier builds silently ignore a filter on the missing dynamic property."""
         for version in ("7.16.1", "7.21.5", "7.24.8"):
             script = render(snapshot(), "198.51.100.0/24", version)
-            acl = "available-from" if version == "7.24.8" else "address"
-            for service in ("ssh", "winbox"):
-                self.assertIn(f"set {service} {acl}=198.51.100.0/24 disabled=no", script)
+            self.assertEqual(script.count("198.51.100.0/24"), 1)
+            self.assertNotIn("available-from=", script)
+            self.assertEqual([line for line in script.splitlines() if line.startswith("/ip service enable ")],
+                             ["/ip service enable ssh", "/ip service enable winbox"])
             if version == "7.16.1":
                 self.assertIn('/ip service disable [find where name~"^(telnet|ftp|www|ssh|winbox|api', script)
             else:
                 self.assertIn("/ip service disable [find where dynamic=no]", script)
+
+    def test_wan_is_last(self):
+        """A missing rule must stop the same RouterOS block that enables the interface."""
+        for protocol, total in (("static", 20), ("dhcp", 21)):
+            info = snapshot()
+            info["ipv4"]["routes"][0]["protocol"] = protocol
+            script = render(info)
+            lines = script.splitlines()
+            self.assertEqual(lines[0], "/interface ethernet disable [find]")
+            self.assertTrue(lines[1].startswith("/ip service disable "))
+            self.assertEqual(lines[2], "{")
+            self.assertLess(script.index("/ip service enable winbox"), script.index("Unexpected IP services"))
+            self.assertIn("disabled=yes name=WAN-Eth1", script)
+            self.assertEqual(script.count("/interface ethernet enable"), 1)
+            self.assertEqual(lines[-3:], ['/interface ethernet enable [find where name="WAN-Eth1"]',
+                                         ':log info "CHR first boot complete"', "}"])
+            start = script.index("/system ntp client set enabled=yes")
+            end = script.index("/ip service enable ssh")
+            checks = script[start:end]
+            sequence = [":local attempts 30", ":while (($attempts > 0)", ":delay 1s",
+                        ":set attempts ($attempts - 1)", "CHR security check failed: WAN disabled"]
+            positions = [checks.index(token) for token in sequence]
+            self.assertEqual(positions, sorted(positions))
+            self.assertIn(f"/ip firewall filter find where !disabled and !invalid]] != {total}", checks)
+            for label in ("WAN disabled", "WAN membership", "factory user", "full user", "IP services",
+                          "service ports", "access-ip", "raw", "nat", "mangle", "WAN input drop",
+                          "WAN forward drop", "ICMP", "SSH and WinBox"):
+                self.assertIn(f':error "CHR security check failed: {label}"', checks)
+            self.assertIn("/ipv6 settings get disable-ipv6", checks)
+            self.assertIn("/ip neighbor discovery-settings get discover-interface-list", checks)
 
     def test_dhcp(self):
         """A renewed lease must never leave the old IP in NAT or a static route."""
@@ -114,6 +163,8 @@ class RouterOSTests(unittest.TestCase):
         self.assertNotIn("192.0.2.86", script)
         self.assertNotIn("/ip route add", script)
         self.assertEqual(script.count("/ip dhcp-client add"), 1)
+        self.assertEqual(script.count("/ip firewall filter add "), 21)
+        self.assertEqual(script.count("src-address-list=access-ip"), 2)
 
     def test_host_route(self):
         """For /32 the peer is the network value on the RouterOS address."""
@@ -216,6 +267,8 @@ class LaunchTests(unittest.TestCase):
                 installer.install.assert_not_called()
                 installer.prepare_routeros.assert_called_once()
                 self.assertNotIn("temporary-for-tests", out.getvalue())
+                self.assertIn("ICMP + SSH + WinBox: address-list access-ip = 198.51.100.5/32 (static)",
+                              out.getvalue())
 
 
 class ImageTests(unittest.TestCase):

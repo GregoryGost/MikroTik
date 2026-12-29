@@ -204,7 +204,8 @@ add action=accept chain=forward comment="ALLOW - Established, Related, Untracked
 add action=accept chain=input connection-state=established,related,untracked
 add action=drop chain=input comment="DROP - Invalid connections" connection-state=invalid
 add action=drop chain=forward connection-state=invalid
-add action=accept chain=input comment="ALLOW - SSH and WinBox" in-interface-list=WAN src-address={access} protocol=tcp dst-port=22,8291 connection-state=new
+add action=accept chain=input comment="ALLOW - ICMP" in-interface-list=WAN src-address-list=access-ip protocol=icmp
+add action=accept chain=input comment="ALLOW - SSH and WinBox" in-interface-list=WAN src-address-list=access-ip protocol=tcp dst-port=22,8291 connection-state=new
 {lease}add action=add-src-to-address-list address-list=psd-blacklist address-list-timeout=4w2d chain=forward comment="Port Scan Detect" in-interface-list=WAN protocol=tcp psd=21,3s,3,1
 add action=add-src-to-address-list address-list=psd-blacklist address-list-timeout=4w2d chain=forward in-interface-list=WAN protocol=udp psd=21,3s,3,1
 add action=add-src-to-address-list address-list=psd-blacklist address-list-timeout=4w2d chain=input in-interface-list=WAN protocol=tcp psd=21,3s,3,1
@@ -238,9 +239,11 @@ def firewall(wan, access):
     lease = ("add action=accept chain=input in-interface-list=WAN protocol=udp "
              "src-port=67 dst-port=68\n") if wan.dhcp else ""
     nat = "action=masquerade" if wan.dhcp else f"action=src-nat to-addresses={wan.address.ip}"
+    # A manually added entry without a timeout survives reboot. Store the source only here.
     return "\n".join(f"/ip firewall {table} {line}"
                      for table, rules in (
-                         ("filter", FILTER.format(access=access, lease=lease)),
+                         ("address-list", f"add list=access-ip address={access}"),
+                         ("filter", FILTER.format(lease=lease)),
                          ("raw", RAW),
                          ("nat", f'add {nat} chain=srcnat comment="SRC-NAT : Internet out" '
                                  'ipsec-policy=out,none out-interface-list=WAN'),
@@ -248,16 +251,55 @@ def firewall(wan, access):
                      for line in rules.splitlines())
 
 
+def security_checks(wan, username, services, helpers):
+    """Recheck mutable RouterOS state while the NIC and all IP services are still down."""
+    # A RouterOS command targeting an empty [find] can succeed without applying anything.
+    # Count effective rules, including the one extra DHCP exception on dynamic uplinks.
+    checks = [
+        ("WAN disabled", '/interface ethernet', 'name="WAN-Eth1" and disabled', 1),
+        ("WAN membership", '/interface list member', 'list="WAN" and interface="WAN-Eth1"', 1),
+        ("factory user", '/user', 'name="admin" and disabled', 1),
+        ("full user", '/user', f'name="{username}" and group="full" and !disabled', 1),
+        ("IP services", '/ip service', f'{services} and !disabled', 0),
+        ("service ports", '/ip firewall service-port', f'{helpers} and !disabled', 0),
+        ("access-ip", '/ip firewall address-list', 'list="access-ip" and !dynamic and !disabled', 1),
+    ]
+    valid = "!disabled and !invalid"
+    tables = (("filter", 21 if wan.dhcp else 20), ("raw", 2), ("nat", 1), ("mangle", 6))
+    for table, count in tables:
+        checks.append((table, f"/ip firewall {table}", valid, count))
+    for chain in ("input", "forward"):
+        checks.append((f"WAN {chain} drop", "/ip firewall filter",
+                       f'{valid} and chain="{chain}" and action="drop" and in-interface-list="WAN"', 1))
+    allow = (f'{valid} and chain="input" and action="accept" and in-interface-list="WAN" '
+             'and src-address-list="access-ip"')
+    checks.append(("ICMP", "/ip firewall filter", f'{allow} and protocol="icmp"', 1))
+    checks.append(("SSH and WinBox", "/ip firewall filter",
+                   f'{allow} and protocol="tcp" and dst-port="22,8291"', 1))
+    # At boot RouterOS can report freshly installed IPsec matchers as invalid for
+    # a short time. Wait with the NIC down, then enforce every check even on timeout.
+    pending = " || ".join(f"([:len [/ip firewall {table} find where {valid}]] != {count})"
+                          for table, count in tables)
+    lines = [":local attempts 30",
+             f":while (($attempts > 0) && ({pending})) do={{",
+             "    :delay 1s",
+             "    :set attempts ($attempts - 1)",
+             "}"]
+    for label, menu, query, count in checks:
+        lines.append(f':if ([:len [{menu} find where {query}]] != {count}) '
+                     f'do={{ :error "CHR security check failed: {label}" }}')
+    return "\n".join(lines)
+
+
 def first_boot(wan, username, access, version):
     """Generate an offline configuration for a pristine CHR. Bring up the WAN last."""
     validate_username(username)
     require(access != ipaddress.IPv4Network(wan.address.ip), "Specify the administrator IP, not the VPS IP")
-    # RouterOS 7.24 renamed the service ACL property.
-    minor = int(re.match(r"7\.(\d+)", version)[1])
-    acl = "available-from" if minor >= 24 else "address"
     # Older RouterOS has no dynamic column and silently finds nothing with dynamic=no.
+    minor = int(re.match(r"7\.(\d+)", version)[1])
     services = ('dynamic=no' if minor >= 20 else
                 'name~"^(telnet|ftp|www|ssh|winbox|api|reverse-proxy)"')
+    helpers = 'name~"^(ftp|tftp|irc|h323|sip|pptp|rtsp)"'
     servers = ",".join(map(str, wan.dns))
     if wan.dhcp:
         peer = "no" if servers else "yes"
@@ -267,10 +309,13 @@ def first_boot(wan, username, access, version):
         network = f" network={wan.gateway}" if wan.address.network.prefixlen == 32 else ""
         uplink = (f"/ip address add address={wan.address}{network} interface=WAN-Eth1\n"
                   f"/ip route add dst-address=0.0.0.0/0 gateway={wan.gateway}")
-    # RouterOS retains autorun.scr as a custom default script. Keep the secret out of it.
+    # Disable Ethernet before the setup block. An error in that block must prevent
+    # the final enable command. Keep the password out of the retained script.
     return f"""\
 /interface ethernet disable [find]
 /ip service disable [find where {services}]
+{{
+:if ([:len [/interface ethernet find]] != 1) do={{ :error "Expected one Ethernet interface" }}
 /ipv6 settings set disable-ipv6=yes
 /ip dhcp-client remove [find]
 /ip address remove [find where dynamic=no]
@@ -285,7 +330,7 @@ def first_boot(wan, username, access, version):
     /user disable [find where name="admin"]
 }}
 :if ([:len [/interface ethernet find where mac-address={wan.mac}]] != 1) do={{ :error "WAN MAC mismatch" }}
-/interface ethernet set [find where mac-address={wan.mac}] name=WAN-Eth1 comment=WAN disable-running-check=no mtu={wan.mtu}
+/interface ethernet set [find where mac-address={wan.mac}] disabled=yes name=WAN-Eth1 comment=WAN disable-running-check=no mtu={wan.mtu}
 /interface list add name=VPN
 /interface list add name=LAN
 /interface list add name=WAN
@@ -296,17 +341,26 @@ def first_boot(wan, username, access, version):
 /tool mac-server mac-winbox set allowed-interface-list=Local
 /tool mac-server ping set enabled=no
 /tool bandwidth-server set enabled=no
-/ip firewall service-port disable [find where name~"^(ftp|tftp|irc|h323|sip|pptp|rtsp)"]
+/ip firewall service-port disable [find where {helpers}]
 {firewall(wan, access)}
 /ip dns set servers="{servers}" allow-remote-requests=no
 {uplink}
 /system ntp client servers add address=2.europe.pool.ntp.org
 /system ntp client servers add address=3.europe.pool.ntp.org
 /system ntp client set enabled=yes
-/ip service set ssh {acl}={access} disabled=no
-/ip service set winbox {acl}={access} disabled=no
+{security_checks(wan, username, services, helpers)}
+:if (![/ipv6 settings get disable-ipv6]) do={{ :error "IPv6 enabled" }}
+:if ([/ip dns get allow-remote-requests]) do={{ :error "Remote DNS enabled" }}
+:if ([/tool mac-server ping get enabled] || [/tool bandwidth-server get enabled]) do={{ :error "Extra services enabled" }}
+:if ([/tool mac-server get allowed-interface-list] != "Local") do={{ :error "MAC server scope" }}
+:if ([/tool mac-server mac-winbox get allowed-interface-list] != "Local") do={{ :error "MAC WinBox scope" }}
+:if ([/ip neighbor discovery-settings get discover-interface-list] != "Local") do={{ :error "Discovery scope" }}
+/ip service enable ssh
+/ip service enable winbox
+:if ([:len [/ip service find where {services} and !disabled]] != 2) do={{ :error "Unexpected IP services" }}
 /interface ethernet enable [find where name="WAN-Eth1"]
 :log info "CHR first boot complete"
+}}
 """.encode("ascii")
 
 
@@ -780,7 +834,7 @@ def options():
     parser.add_argument("--archive", help="use a local ZIP (requires --sha256)")
     parser.add_argument("--username", help="new RouterOS full administrator (not admin)")
     parser.add_argument("--password", help="initial password (visible in argv). Omit for a hidden prompt")
-    parser.add_argument("--allow-from", help="trusted administrator IPv4 or CIDR for SSH and WinBox")
+    parser.add_argument("--allow-from", help="static IPv4 or CIDR in access-ip for ICMP, SSH and WinBox")
     parser.add_argument("--dns", help="override IPv4 DNS servers, separated by commas")
     args, unknown = parser.parse_known_args()
     require(not unknown, "Unknown arguments. See --help")
@@ -819,7 +873,8 @@ def main():
         print(f"WAN-Eth1 {wan.mac} MTU {wan.mtu}: {wan.address} via {wan.gateway}",
               "(renew via DHCP)" if wan.dhcp else "(static)")
         print("IPv4 DNS:", ", ".join(map(str, wan.dns)) or "DHCP", "| IPv6 disabled")
-        print(f"Full user {args.username}, SSH + WinBox only from {args.allow_from}, admin disabled")
+        print(f"Full user {args.username}, admin disabled")
+        print(f"WAN ICMP + SSH + WinBox: address-list access-ip = {args.allow_from} (static)")
     memory_check(2 * IMAGE_SIZE + sum(used for _, used, _ in active))
     with load_image(args.version, name, args.sha256, args.archive) as image:
         print("Verified archive SHA-256, ZIP and RAW image.", flush=True)
