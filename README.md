@@ -39,8 +39,8 @@
 `apt-get update && apt-get install curl e2fsprogs`. Ссылка ведёт на конкретный коммит.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/GregoryGost/MikroTik/743749c47d1a28cc93b96544e5faa50d5c86f7ea/CHR/make-chr.sh -o /root/make-chr.sh
-echo '81d9a5885dce9b29f108c174e0e15af2361689e859dc9047a3e6d897214782bb  /root/make-chr.sh' | sha256sum -c -
+curl -fsSL https://raw.githubusercontent.com/GregoryGost/MikroTik/db5150f7da67085f6346504de7d9aeaf0178b4bc/CHR/make-chr.sh -o /root/make-chr.sh
+echo '3895ecf19f41d67c9bc9d3f7d03930424305cffddaabe082ada85116e405b777  /root/make-chr.sh' | sha256sum -c -
 ```
 
 Остановитесь при ошибке загрузки или несовпадении SHA-256. Обновите файл, даже если
@@ -98,8 +98,9 @@ bash /root/make-chr.sh 7.24.8 --username vpsops --allow-from "$TRUSTED"
 до 64 знаков. Имя должно заканчиваться буквой или цифрой и не начинаться с точки или дефиса.
 Штатное имя `admin` зарезервировано.
 
-Подтвердите запись точной фразой с именем диска, которую покажет скрипт.
-Пустая строка, другой диск и ввод без терминала отменяют операцию.
+Сверьте путь и размер системного диска в последнем предупреждении. Введите только имя диска
+без `/dev/` и нажмите Enter. Например, для `/dev/sda` введите `sda`, для `/dev/nvme0n1` — `nvme0n1`.
+Пустой Enter, несовпадение имени и ввод без терминала отменяют операцию.
 После успешной записи VPS сразу перезагрузится, а SSH-соединение закроется.
 
 Дождитесь применения конфигурации. Войдите с разрешённого адреса по SSH или через WinBox
