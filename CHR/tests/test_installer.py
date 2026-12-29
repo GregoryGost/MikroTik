@@ -224,27 +224,27 @@ class CommandTests(unittest.TestCase):
             terminal.assert_not_called()
 
     def test_confirmation_rejects_other_input(self):
-        """Only a complete line with the exact disk name may confirm a write."""
+        """Reject EOF, blank lines, partial answers and anything beyond one affirmative letter."""
         self.stack.enter_context(patch.object(self.output, "isatty", return_value=True))
-        for reply in ("", "\n", "y\n", "yes\n", "sda\n", "vda1\n", "/dev/vda\n", "ERASE /dev/vda\n",
-                      "VDA\n", "vda \n", "vda", "\nvda\n"):
+        for reply in ("", "\n", "n\n", "N\n", "y", "Y", "yes\n", "YY\n", " y\n", "Y \n",
+                      "vda\n", "/dev/vda\n", "ERASE /dev/vda\n", "\nY\n"):
             with self.subTest(reply=reply), patch("builtins.open", return_value=io.StringIO(reply)), \
                     self.assertRaisesRegex(RuntimeError, "Cancelled"):
                 chr_install.confirm(self.plan)
 
-    def test_confirmation_uses_short_disk_name(self):
-        """Show the full target and size but request only its device name, including any digits."""
-        for name in ("sda", "vda", "xvda", "nvme0n1", "mmcblk0"):
+    def test_confirmation_accepts_y(self):
+        """Show the target, size and consequences before accepting either case of Y."""
+        for name, reply in (("sda", "Y\n"), ("nvme0n1", "y\n")):
             plan = self.plan._replace(disk="/dev/" + name, size=20 << 30)
             output = io.StringIO()
-            with self.subTest(name=name), contextlib.redirect_stdout(output), \
+            with self.subTest(name=name, reply=reply), contextlib.redirect_stdout(output), \
                     patch.object(output, "isatty", return_value=True), \
-                    patch("builtins.open", return_value=io.StringIO(name + "\n")) as terminal:
+                    patch("builtins.open", return_value=io.StringIO(reply)) as terminal:
                 chr_install.confirm(plan)
                 terminal.assert_called_once_with("/dev/tty", encoding="utf-8")
-                self.assertIn(f"/dev/{name} (20480 MiB)", output.getvalue())
-                self.assertIn(f"Type {name} and press Enter", output.getvalue())
-                self.assertIn("Enter alone to cancel", output.getvalue())
+                self.assertTrue(output.getvalue().endswith(
+                    f"ALL DATA ON /dev/{name} (20480 MiB) WILL BE LOST.\n"
+                    "Install CHR and reboot the VPS? [y/N] "))
 
     def test_only_target_swap(self):
         """Match a swap file by its backing filesystem and a block swap by its device number."""
