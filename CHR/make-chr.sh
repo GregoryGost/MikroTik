@@ -1,5 +1,5 @@
 #!/bin/bash
-# Keep the single-file download and the original "bash make-chr.sh VERSION" interface.
+# Single-file download with mandatory first-boot configuration for destructive installs.
 # Use the system Python in isolated mode. The installer is read in full before it starts.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C LD_BIND_NOW=1
@@ -9,13 +9,16 @@ exec /usr/bin/python3 -IS - "$@" <<'PYTHON'
 import argparse
 import ctypes
 import fcntl
+import getpass
 import hashlib
+import ipaddress
 import json
 import mmap
 import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import signal
 import stat
 import struct
@@ -24,6 +27,7 @@ import sys
 import tempfile
 import urllib.parse
 import urllib.request
+import warnings
 import zipfile
 from contextlib import ExitStack
 from typing import NamedTuple
@@ -82,6 +86,299 @@ def show_network(info):
                 print(family, json.dumps(route))
     print("DNS", json.dumps(info["dns"]))
     print("=== END NETWORK ===", flush=True)
+
+
+class Wan(NamedTuple):
+    """Only these validated, typed fields may be interpolated into RouterOS commands."""
+    mac: str
+    mtu: int
+    address: ipaddress.IPv4Interface
+    gateway: ipaddress.IPv4Address
+    dns: tuple
+    dhcp: bool
+
+
+def ipv4(value):
+    """Reject unusable endpoints, host names, unspecified addresses and IPv6."""
+    address = ipaddress.IPv4Address(value)
+    require(not (address.is_loopback or address.is_multicast or address.is_unspecified or
+                 address.is_reserved), "Invalid IPv4 endpoint: " + str(address))
+    return address
+
+
+def management(value):
+    """Require a single explicit source IP or a correctly aligned, non-universal CIDR."""
+    subnet = ipaddress.IPv4Network(value, strict=True)
+    require(subnet.prefixlen > 0, "Refusing unrestricted management access")
+    ipv4(subnet.network_address)
+    require(not subnet.is_link_local, "Cannot manage the WAN from a link-local address")
+    return subnet
+
+
+def resolvers(info, override):
+    """Keep ordered upstream IPv4 resolvers. Local stubs will disappear with Ubuntu."""
+    if override is not None:
+        return tuple(dict.fromkeys(ipv4(item) for item in override.split(",")))
+    result = []
+    for lines in info["dns"].values():
+        for line in lines:
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] == "nameserver":
+                try:
+                    server = ipv4(fields[1])
+                except (ValueError, RuntimeError):
+                    continue
+                if server not in result:
+                    result.append(server)
+    return tuple(result)
+
+
+def wan_settings(info, dns=None):
+    """Translate a single main-table Ethernet uplink. Never guess which IP to use for NAT."""
+    defaults = [route for route in info["ipv4"]["routes"]
+                if route.get("dst") in ("default", "0.0.0.0/0")]
+    require(len(defaults) == 1, "Need one unambiguous default IPv4 route")
+    route = defaults[0]
+    require(route.get("table", "main") in ("main", 254, "254") and route.get("gateway")
+            and route.get("dev") and not route.get("nexthops") and not route.get("multipath"),
+            "Unsupported IPv4 routing table or gateway")
+    require(all(rule.get("table") in ("main", "local", "default", 254, 255, 253, "254", "255", "253")
+                for rule in info["ipv4"]["rules"]), "Custom IPv4 policy routing needs manual migration")
+    links = [link for link in info["interfaces"] if "LOOPBACK" not in link.get("flags", ())]
+    require(len(links) == 1 and links[0]["ifname"] == route["dev"] and
+            links[0].get("link_type") == "ether" and "link_index" not in links[0],
+            "Need a single Ethernet uplink without VLANs, bridges or tunnels")
+    link = links[0]
+    mac = link.get("address", "").upper()
+    require(re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", mac) and mac != "00:00:00:00:00:00"
+            and not int(mac[:2], 16) & 1, "Invalid WAN MAC")
+    mtu = link.get("mtu")
+    require(type(mtu) is int and 576 <= mtu <= 9000, "Unsupported WAN MTU")
+    addresses = [a for a in link["addr_info"] if a["family"] == "inet" and a.get("scope") == "global"]
+    require(len(addresses) == 1, "Need one primary IPv4 address on the WAN")
+    entry = addresses[0]
+    host = ipaddress.IPv4Interface(f"{ipv4(entry['local'])}/{entry['prefixlen']}")
+    gateway = ipv4(route["gateway"])
+    require(host.network.prefixlen > 0 and host.ip != gateway and
+            (host.network.prefixlen == 32 or gateway in host.network),
+            "Unsupported off-subnet gateway or invalid prefix")
+    require(not route.get("prefsrc") or ipv4(route["prefsrc"]) == host.ip,
+            "Default route source does not match the WAN address")
+    dhcp = route.get("protocol") in ("dhcp", 16, "16")
+    require(dhcp or not entry.get("dynamic"), "Ambiguous dynamic address without a DHCP route")
+    servers = resolvers(info, dns)
+    require(dhcp or servers, "No upstream IPv4 DNS found. Supply --dns IPv4[,IPv4]")
+    return Wan(mac, mtu, host, gateway, servers, dhcp)
+
+
+def validate_username(name):
+    """Accept an unambiguous RouterOS user name distinct from the factory account."""
+    require(re.fullmatch(r"(?![.-])[A-Za-z0-9_@.#-]{0,63}[A-Za-z0-9]", name)
+            and name.lower() != "admin", "Invalid --username or reserved name admin")
+
+
+def password_bytes(value):
+    """The password is file data, never interpolated into RouterOS source."""
+    require(value.isprintable() and value.strip() and 8 <= len(value.encode("utf-8")) <= 64,
+            "Use 8-64 UTF-8 bytes for the password, without control characters")
+    return value.encode("utf-8")
+
+
+def credentials(args):
+    """Prefer a non-echoing terminal. Never echo the password into a log or preview."""
+    if args.password is not None:
+        return password_bytes(args.password)
+    if args.dry_run:
+        # A rehearsal still exercises the same disk-image preparation path.
+        return secrets.token_hex(16).encode()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        first = getpass.getpass("New RouterOS password: ")
+        require(first == getpass.getpass("Repeat password: "), "Passwords differ")
+        return password_bytes(first)
+
+
+# Keep the requested IPv4 rule order. Management must precede PSD and both flood lists.
+FILTER = """\
+add action=accept chain=forward comment="ALLOW - Established, Related, Untracked connections" connection-state=established,related,untracked
+add action=accept chain=input connection-state=established,related,untracked
+add action=drop chain=input comment="DROP - Invalid connections" connection-state=invalid
+add action=drop chain=forward connection-state=invalid
+add action=accept chain=input comment="ALLOW - SSH and WinBox" in-interface-list=WAN src-address={access} protocol=tcp dst-port=22,8291 connection-state=new
+{lease}add action=add-src-to-address-list address-list=psd-blacklist address-list-timeout=4w2d chain=forward comment="Port Scan Detect" in-interface-list=WAN protocol=tcp psd=21,3s,3,1
+add action=add-src-to-address-list address-list=psd-blacklist address-list-timeout=4w2d chain=forward in-interface-list=WAN protocol=udp psd=21,3s,3,1
+add action=add-src-to-address-list address-list=psd-blacklist address-list-timeout=4w2d chain=input in-interface-list=WAN protocol=tcp psd=21,3s,3,1
+add action=add-src-to-address-list address-list=psd-blacklist address-list-timeout=4w2d chain=input in-interface-list=WAN protocol=udp psd=21,3s,3,1
+add action=jump chain=forward comment="DDoS - SYN flood protection" connection-state=new in-interface-list=WAN jump-target=SYN-Protect protocol=tcp tcp-flags=syn
+add action=jump chain=input connection-state=new in-interface-list=WAN jump-target=SYN-Protect protocol=tcp tcp-flags=syn
+add action=return chain=SYN-Protect limit=200,5:packet
+add action=add-src-to-address-list address-list=ddos-blacklist address-list-timeout=4w2d chain=SYN-Protect log=yes log-prefix="DDoS: SYN-Protect"
+add action=jump chain=forward comment="DDoS - Main protection" connection-state=new in-interface-list=WAN jump-target=DDoS-Protect
+add action=jump chain=input connection-state=new in-interface-list=WAN jump-target=DDoS-Protect
+add action=return chain=DDoS-Protect dst-limit=15,15,src-address/10s
+add action=add-src-to-address-list address-list=ddos-blacklist address-list-timeout=4w2d chain=DDoS-Protect log=yes log-prefix="DDoS: MAIN-Protect"
+add action=drop chain=forward comment="DROP - Block all other connections on the WAN" in-interface-list=WAN log=yes log-prefix=DROP-FORWARD
+add action=drop chain=input in-interface-list=WAN"""
+
+RAW = """\
+add action=drop chain=prerouting comment="DoS, DDoS - Drop blacklist IP" in-interface-list=WAN src-address-list=ddos-blacklist
+add action=drop chain=prerouting comment="Port Scanner Detect (PSD) - Drop blacklist IP" in-interface-list=WAN src-address-list=psd-blacklist"""
+
+MANGLE = """\
+add action=change-mss chain=forward comment="Fix MSS for Open sites" in-interface-list=WAN ipsec-policy=in,none new-mss=clamp-to-pmtu protocol=tcp tcp-flags=syn tcp-mss=1300-65535
+add action=change-mss chain=forward ipsec-policy=out,none new-mss=clamp-to-pmtu out-interface-list=WAN protocol=tcp tcp-flags=syn tcp-mss=1300-65535
+add action=strip-ipv4-options chain=postrouting comment="DSCP (SIP=5) / Fix outgoing TTL (Linux=64) / Clear DF / Strip IPv4 Options" ipsec-policy=out,none out-interface-list=WAN
+add action=change-dscp chain=postrouting ipsec-policy=out,none new-dscp=5 out-interface-list=WAN
+add action=clear-df chain=postrouting ipsec-policy=out,none out-interface-list=WAN
+add action=change-ttl chain=postrouting ipsec-policy=out,none new-ttl=set:64 out-interface-list=WAN passthrough=no"""
+
+
+def firewall(wan, access):
+    """Use a fixed source IP on static links and follow lease changes on DHCP."""
+    lease = ("add action=accept chain=input in-interface-list=WAN protocol=udp "
+             "src-port=67 dst-port=68\n") if wan.dhcp else ""
+    nat = "action=masquerade" if wan.dhcp else f"action=src-nat to-addresses={wan.address.ip}"
+    return "\n".join(f"/ip firewall {table} {line}"
+                     for table, rules in (
+                         ("filter", FILTER.format(access=access, lease=lease)),
+                         ("raw", RAW),
+                         ("nat", f'add {nat} chain=srcnat comment="SRC-NAT : Internet out" '
+                                 'ipsec-policy=out,none out-interface-list=WAN'),
+                         ("mangle", MANGLE))
+                     for line in rules.splitlines())
+
+
+def first_boot(wan, username, access, version):
+    """Generate an offline configuration for a pristine CHR. Bring up the WAN last."""
+    validate_username(username)
+    require(access != ipaddress.IPv4Network(wan.address.ip), "Specify the administrator IP, not the VPS IP")
+    # RouterOS 7.24 renamed the service ACL property.
+    minor = int(re.match(r"7\.(\d+)", version)[1])
+    acl = "available-from" if minor >= 24 else "address"
+    # Older RouterOS has no dynamic column and silently finds nothing with dynamic=no.
+    services = ('dynamic=no' if minor >= 20 else
+                'name~"^(telnet|ftp|www|ssh|winbox|api|reverse-proxy)"')
+    servers = ",".join(map(str, wan.dns))
+    if wan.dhcp:
+        peer = "no" if servers else "yes"
+        uplink = ("/ip dhcp-client add interface=WAN-Eth1 disabled=no add-default-route=yes "
+                  f"use-peer-dns={peer} use-peer-ntp=no")
+    else:
+        network = f" network={wan.gateway}" if wan.address.network.prefixlen == 32 else ""
+        uplink = (f"/ip address add address={wan.address}{network} interface=WAN-Eth1\n"
+                  f"/ip route add dst-address=0.0.0.0/0 gateway={wan.gateway}")
+    # RouterOS retains autorun.scr as a custom default script. Keep the secret out of it.
+    return f"""\
+/interface ethernet disable [find]
+/ip service disable [find where {services}]
+/ipv6 settings set disable-ipv6=yes
+/ip dhcp-client remove [find]
+/ip address remove [find where dynamic=no]
+/ip route remove [find where dynamic=no]
+{{
+    :local id [/file find where name="chr-setup.dat"]
+    :if ([:len $id] != 1) do={{ :error "Missing first-boot credential" }}
+    :local key [/file get $id contents]
+    :if ([:len $key] < 8) do={{ :error "Invalid first-boot credential" }}
+    /user add name="{username}" password=$key group=full
+    /file remove $id
+    /user disable [find where name="admin"]
+}}
+:if ([:len [/interface ethernet find where mac-address={wan.mac}]] != 1) do={{ :error "WAN MAC mismatch" }}
+/interface ethernet set [find where mac-address={wan.mac}] name=WAN-Eth1 comment=WAN disable-running-check=no mtu={wan.mtu}
+/interface list add name=VPN
+/interface list add name=LAN
+/interface list add name=WAN
+/interface list add name=Local include=LAN,VPN
+/interface list member add list=WAN interface=WAN-Eth1
+/ip neighbor discovery-settings set discover-interface-list=Local
+/tool mac-server set allowed-interface-list=Local
+/tool mac-server mac-winbox set allowed-interface-list=Local
+/tool mac-server ping set enabled=no
+/tool bandwidth-server set enabled=no
+/ip firewall service-port disable [find where name~"^(ftp|tftp|irc|h323|sip|pptp|rtsp)"]
+{firewall(wan, access)}
+/ip dns set servers="{servers}" allow-remote-requests=no
+{uplink}
+/system ntp client servers add address=2.europe.pool.ntp.org
+/system ntp client servers add address=3.europe.pool.ntp.org
+/system ntp client set enabled=yes
+/ip service set ssh {acl}={access} disabled=no
+/ip service set winbox {acl}={access} disabled=no
+/interface ethernet enable [find where name="WAN-Eth1"]
+:log info "CHR first boot complete"
+""".encode("ascii")
+
+
+def routeros_partition(image, machine):
+    """Match both partition tables, boundaries and filesystem before editing partition 2."""
+    boot, size = struct.unpack_from("<II", image, 446 + 8)
+    start, sectors = struct.unpack_from("<II", image, 462 + 8)
+    layouts = {"x86_64": (34, 65536, 65570, 192478),
+               "aarch64": (2048, 67584, 69632, 188416)}
+    # The original 7.16.1 x86 RAW uses exclusive GPT ends. Only accept that exact
+    # published image as a legacy exception. Do not relax layout checks for other builds.
+    legacy = (machine == "x86_64" and struct.unpack_from("<Q", image, 1064)[0] == start
+              and hashlib.sha256(image).hexdigest() ==
+              "d5341506ab7cdc1723651a9ec02476171acbb5a4d54f68080af6fcda3f3035de")
+    require(len(image) == IMAGE_SIZE and image[512:520] == b"EFI PART"
+            and layouts.get(machine) == (boot, size, start, sectors)
+            and struct.unpack_from("<QQ", image, 1024 + 32) == (boot, start - 1 + legacy)
+            and struct.unpack_from("<QQ", image, 1152 + 32) == (start, start + sectors - 1 + legacy)
+            and image[start * 512 + 1080:start * 512 + 1082] == b"\x53\xef",
+            "Unrecognized CHR partition layout. Refusing first-boot changes")
+    return start * 512, (start + sectors) * 512
+
+
+def prepare_routeros(image, machine, script, password):
+    """Edit a RAM copy via e2fsprogs. No host mount, disk temporary file or shell parsing."""
+    first, end = routeros_partition(image, machine)
+    with ExitStack() as stack:
+        def ram_file(label, data):
+            """Hand e2fsprogs a private anonymous file instead of secrets in its arguments."""
+            fd = os.memfd_create(label)
+            stack.callback(os.close, fd)
+            os.fchmod(fd, 0o600)
+            require(os.write(fd, data) == len(data), "Short write to RAM")
+            return fd
+
+        part = ram_file("partition", memoryview(image)[first:end])
+        target = f"/proc/self/fd/{part}"
+
+        def tool(*args, fds=()):
+            """Capture diagnostics privately. Never print data read back from the image."""
+            result = subprocess.run([*args, target], stdin=subprocess.DEVNULL, capture_output=True,
+                                    pass_fds=(part, *fds))
+            require(result.returncode == 0, f"{args[0]} failed while preparing CHR")
+            return result.stdout
+
+        def read(command):
+            """Read the actual result, since debugfs can exit zero on a command error."""
+            return tool("debugfs", "-R", command)
+
+        def put(path, data):
+            """Write only fixed file names and require a byte-identical readback."""
+            source = ram_file("first-boot", data)
+            tool("debugfs", "-w", "-R", f"write /proc/self/fd/{source} {path}", fds=(source,))
+            require(read("cat " + path) == data, "First-boot verification failed for " + path)
+
+        # x86 ships a blank autorun placeholder. ARM64 ships an empty /rw directory.
+        tool("e2fsck", "-fn")
+        listing = read("ls -p /rw").decode().splitlines()
+        entries = {row.split("/")[5] for row in listing if row}
+        require({".", ".."} <= entries and entries <= {".", "..", "autorun.scr", "REBOOT"},
+                "Unexpected /rw contents. Need an unconfigured CHR image")
+        if "autorun.scr" in entries:
+            require(not read("cat /rw/autorun.scr").strip(), "Image already has an autorun script")
+            tool("debugfs", "-w", "-R", "rm /rw/autorun.scr")
+        tool("debugfs", "-w", "-R", "mkdir /rw/disk")
+        put("/rw/disk/chr-setup.dat", password)
+        put("/rw/autorun.scr", script)
+        tool("e2fsck", "-fn")
+        require(os.fstat(part).st_size == end - first, "Partition size changed")
+        with memoryview(image) as view:
+            require(os.preadv(part, [view[first:end]], 0) == end - first,
+                    "Short read of the prepared RouterOS partition")
 
 
 def devno(device):
@@ -464,16 +761,16 @@ def confirm(plan):
     require(sys.stdout.isatty(), "Use a terminal (ssh -t) to install")
     phrase = "ERASE " + plan.disk
     print("ALL DATA ON THIS DISK WILL BE LOST. Save the network details OFF the VPS.")
-    print("CHR starts with DHCP on ether1 and a blank admin password. Restrict access first.")
-    print("Static IPs are NOT imported. Without DHCP or a console you may lose access.")
+    print("Limit inbound access at the provider before first boot. Keep a console available.")
+    print("The initial password is stored in the image until first boot. Rotate it afterwards.")
     print(f"Type {phrase} to write, verify and immediately restart, or press Enter to cancel.",
           flush=True)
     with open("/dev/tty", encoding="utf-8") as terminal:
         require(terminal.readline() == phrase + "\n", "Cancelled")
 
 
-def main():
-    """Preserve the version argument and allow a read-only rehearsal and off-host export."""
+def options():
+    """Never include unknown arguments (which may be password fragments) in errors."""
     parser = argparse.ArgumentParser(prog="make-chr.sh", description=__doc__, allow_abbrev=False)
     parser.add_argument("version", nargs="?", help="RouterOS 7 version, for example 7.24.8")
     parser.add_argument("--network-only", action="store_true", help="print network JSON and exit")
@@ -481,31 +778,64 @@ def main():
     parser.add_argument("--uefi", action="store_true", help="convert x86 CHR boot partition to FAT16 for UEFI")
     parser.add_argument("--sha256", help="pinned SHA-256 of the ZIP instead of the vendor sidecar")
     parser.add_argument("--archive", help="use a local ZIP (requires --sha256)")
-    args = parser.parse_args()
+    parser.add_argument("--username", help="new RouterOS full administrator (not admin)")
+    parser.add_argument("--password", help="initial password (visible in argv). Omit for a hidden prompt")
+    parser.add_argument("--allow-from", help="trusted administrator IPv4 or CIDR for SSH and WinBox")
+    parser.add_argument("--dns", help="override IPv4 DNS servers, separated by commas")
+    args, unknown = parser.parse_known_args()
+    require(not unknown, "Unknown arguments. See --help")
     if args.network_only:
-        require(not any((args.version, args.dry_run, args.uefi, args.archive, args.sha256)),
-                "--network-only must be used alone")
+        require(len(sys.argv) == 2, "--network-only must be used alone")
+        return args
+    require(args.version, "Specify a RouterOS version or use --help")
+    if not args.dry_run or any(item is not None for item in
+                               (args.username, args.password, args.allow_from, args.dns)):
+        require(args.username and args.allow_from, "Need both --username and --allow-from")
+        validate_username(args.username)
+        args.allow_from = management(args.allow_from)
+    return args
+
+
+def main():
+    """Keep the original read-only modes. A real write always requires a configured image."""
+    args = options()
+    if args.network_only:
         print(json.dumps(network(), indent=2, sort_keys=True))
         return
-    require(args.version, "Specify a RouterOS version or use --help")
-    name = artifact(args.version, platform.machine())
+    machine = platform.machine()
+    name = artifact(args.version, machine)
     require(os.geteuid() == 0, "Run as root")
-    check_firmware(platform.machine(), args.uefi)
+    check_firmware(machine, args.uefi)
     plan = inspect()
     preflight(plan)
     active = swaps(plan.members)
     print(f"Target {plan.disk} ({plan.number}, {plan.size // MIB} MiB), image {name}.zip")
     print("Filesystems to protect:", plan.mounts, "Swap to disable:", active)
-    show_network(network())
+    info = network()
+    show_network(info)
+    if args.username:
+        wan = wan_settings(info, args.dns)
+        script = first_boot(wan, args.username, args.allow_from, args.version)
+        print(f"WAN-Eth1 {wan.mac} MTU {wan.mtu}: {wan.address} via {wan.gateway}",
+              "(renew via DHCP)" if wan.dhcp else "(static)")
+        print("IPv4 DNS:", ", ".join(map(str, wan.dns)) or "DHCP", "| IPv6 disabled")
+        print(f"Full user {args.username}, SSH + WinBox only from {args.allow_from}, admin disabled")
     memory_check(2 * IMAGE_SIZE + sum(used for _, used, _ in active))
     with load_image(args.version, name, args.sha256, args.archive) as image:
         print("Verified archive SHA-256, ZIP and RAW image.", flush=True)
         if args.uefi:
             prepare_uefi(image)
+        if args.username:
+            prepare_routeros(image, machine, script, credentials(args))
+            print("Verified the first-boot files and RouterOS filesystem.")
+        elif args.dry_run:
+            print("Image-only check. Add --username and --allow-from to rehearse first boot.")
         if args.dry_run:
             print("Dry run complete. No raw writes, swapoff, freeze or reboot attempted.")
             return
+        require(args.username and args.allow_from, "Missing first-boot settings")
         confirm(plan)
+        require(wan_settings(network(), args.dns) == wan, "WAN changed. Repeat the check")
         install(plan, image, active)
 
 
